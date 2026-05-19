@@ -1,0 +1,101 @@
+name: self-test
+
+on:
+  push:
+  pull_request:
+
+# Exercise subms-action-diff-aggregate against synthetic subms-diff.json
+# artifacts stored in side directories (mimicking actions/download-artifact).
+
+jobs:
+  rollup-with-one-regression:
+    name: one of two components regressed -> aggregate fails
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage synthetic per-component diffs
+        run: |
+          mkdir -p subms-diffs/subms-diff-foo-rust subms-diffs/subms-diff-bar-java
+
+          cat > subms-diffs/subms-diff-foo-rust/subms-diff.json << 'EOF'
+          {
+            "baseline_workload":"foo","candidate_workload":"foo","lang":"rust",
+            "regression_threshold_pct":15,"per_stage_thresholds":{},
+            "has_regression":true,
+            "stages":[
+              {"stage":"put","worst_regression_pct":30,"metrics":[]},
+              {"stage":"get","worst_regression_pct":5, "metrics":[]}
+            ],
+            "baseline_only_stages":[],"candidate_only_stages":[]
+          }
+          EOF
+
+          cat > subms-diffs/subms-diff-bar-java/subms-diff.json << 'EOF'
+          {
+            "baseline_workload":"bar","candidate_workload":"bar","lang":"java",
+            "regression_threshold_pct":15,"per_stage_thresholds":{},
+            "has_regression":false,
+            "stages":[
+              {"stage":"add","worst_regression_pct":2,"metrics":[]}
+            ],
+            "baseline_only_stages":[],"candidate_only_stages":[]
+          }
+          EOF
+
+      - name: Aggregate (expected to fail)
+        id: agg
+        continue-on-error: true
+        uses: ./
+        with:
+          diff-glob: "subms-diffs/*"
+          top-n: "5"
+          comment: "false"
+
+      - name: Assert aggregate failed + correctly attributed
+        run: |
+          if [ "${{ steps.agg.outcome }}" != "failure" ]; then
+            echo "expected aggregate to fail"; exit 1
+          fi
+          [ "${{ steps.agg.outputs.has-regression }}" = "true" ] || { echo "wrong has-regression"; exit 1; }
+          # Worst component should be foo (rust) with put at +30%.
+          echo "worst-component: ${{ steps.agg.outputs.worst-component }}"
+          case "${{ steps.agg.outputs.worst-component }}" in
+            *foo*rust*put*) ;;
+            *) echo "unexpected worst-component"; exit 1 ;;
+          esac
+          test -f subms-diff-aggregate.json
+          jq -e '.regressed_component_count == 1' subms-diff-aggregate.json
+          jq -e '.component_count == 2' subms-diff-aggregate.json
+
+  all-clean:
+    name: zero regressions -> aggregate passes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage clean diffs
+        run: |
+          mkdir -p subms-diffs/subms-diff-foo-rust subms-diffs/subms-diff-bar-java
+          for f in subms-diffs/subms-diff-foo-rust/subms-diff.json subms-diffs/subms-diff-bar-java/subms-diff.json; do
+            cat > "$f" << 'EOF'
+          {
+            "baseline_workload":"x","candidate_workload":"x","lang":"rust",
+            "regression_threshold_pct":15,"per_stage_thresholds":{},
+            "has_regression":false,
+            "stages":[{"stage":"put","worst_regression_pct":2,"metrics":[]}],
+            "baseline_only_stages":[],"candidate_only_stages":[]
+          }
+          EOF
+          done
+
+      - name: Aggregate
+        id: agg
+        uses: ./
+        with:
+          diff-glob: "subms-diffs/*"
+          comment: "false"
+
+      - name: Assert clean rollup
+        run: |
+          [ "${{ steps.agg.outputs.has-regression }}" = "false" ] || { echo "expected has-regression=false"; exit 1; }

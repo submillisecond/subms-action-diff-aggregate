@@ -1,0 +1,94 @@
+name: subms-action-diff-aggregate
+description: |
+  Collect N `subms-diff.json` artifacts produced by upstream `subms-action-diff`
+  matrix jobs, compute a top-level verdict + worst-N regression list, post a
+  single sticky PR comment, render an aggregated table in the Actions job
+  summary, and (optionally) fail the status check when any component's
+  has_regression is true.
+
+  A typical use is in a matrix workflow (N components x M languages). Without
+  aggregation the PR collects one comment per matrix entry. With this action
+  the PR gets a single comment listing the worst-regressing components, while
+  the per-entry artifacts stay available for drill-down.
+
+
+branding:
+  icon: 'layers'
+  color: 'blue'
+
+inputs:
+  diff-glob:
+    description: |
+      Glob (relative to the working dir) pointing at downloaded subms-action-diff
+      artifacts. Each matched directory should contain a `subms-diff.json`
+      file. Default assumes the upstream job used `actions/download-artifact`
+      with `path: subms-diffs` and `pattern: subms-diff-*`.
+    required: false
+    default: "subms-diffs/*"
+  top-n:
+    description: How many worst-regressing components to list in the summary.
+    required: false
+    default: "10"
+  fail-on-regression:
+    description: |
+      "true" (default) makes the action exit non-zero when any component
+      regressed. Set "false" for a comment-only signal.
+    required: false
+    default: "true"
+  comment:
+    description: '"true" (default) to post / update a PR comment. Needs `permissions: pull-requests: write`.'
+    required: false
+    default: "true"
+  comment-marker:
+    description: |
+      Opaque marker embedded in the sticky comment. Override to run multiple
+      aggregations against the same PR (e.g. one for Rust matrix, one for
+      Java matrix) without overwriting each other.
+    required: false
+    default: "subms-diff-aggregate"
+
+outputs:
+  has-regression:
+    description: '"true" if any component regressed; "false" otherwise.'
+    value: ${{ steps.agg.outputs.has-regression }}
+  worst-component:
+    description: '"<recipe>/<lang> <stage>" of the worst regression across components; empty when none.'
+    value: ${{ steps.agg.outputs.worst-component }}
+  worst-pct:
+    description: Worst regression percent across components; "0" when none.
+    value: ${{ steps.agg.outputs.worst-pct }}
+
+runs:
+  using: composite
+  steps:
+    - name: Aggregate diffs
+      id: agg
+      shell: bash
+      env:
+        DIFF_GLOB: ${{ inputs.diff-glob }}
+        TOP_N: ${{ inputs.top-n }}
+        FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        COMMENT_MARKER: ${{ inputs.comment-marker }}
+      run: node ${{ github.action_path }}/aggregate.js
+
+    - name: Upload aggregated summary
+      if: always()
+      uses: actions/upload-artifact@26f96dfa697d77e81fd5907df203aa23a56210a8  # v4.3.0
+      with:
+        name: subms-action-diff-aggregate
+        path: |
+          subms-diff-aggregate.json
+          subms-diff-aggregate.md
+        if-no-files-found: warn
+
+    - name: Post sticky aggregate PR comment
+      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea  # v7.0.1
+      with:
+        script: |
+          const post = require('${{ github.action_path }}/post-sticky-comment.js');
+          await post({
+            github, context,
+            bodyPath: 'subms-diff-aggregate.md',
+            marker: `${{ inputs.comment-marker }}`,
+          });
